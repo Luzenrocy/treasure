@@ -1,3 +1,17 @@
+import { sep } from '@tauri-apps/api/path';
+
+export function normalizeHostPath(path: string): string {
+  return sep() === '\\' ? path.replace(/\//g, '\\') : path;
+}
+
+export function joinHostPath(directory: string, ...segments: string[]): string {
+  const separator = sep();
+  const base = normalizeHostPath(directory);
+  if (segments.length === 0) return base;
+  const prefix = !base || base.endsWith(separator) ? base : base + separator;
+  return prefix + segments.join(separator);
+}
+
 export interface FileGrant {
   id: string;
   name: string;
@@ -15,7 +29,7 @@ export interface GrantRecord {
   path: string;
   kind: 'file' | 'directory';
   access?: 'read' | 'write' | 'read_write';
-  selectedDirectory?: boolean;
+  selectedDirectory?: { recursive: boolean };
   /** Present only when this reference descends from a durable access grant. */
   rootGrantId?: string;
 }
@@ -25,7 +39,7 @@ export interface GrantRecord {
 export function isPathWithinGrantedRoot(targetPath: string, rootPath: string): boolean {
   const target = normalizePath(targetPath);
   const root = normalizePath(rootPath);
-  return target === root || target.startsWith(`${root}/`);
+  return target === root || target.startsWith(root.endsWith('/') ? root : `${root}/`);
 }
 
 /**
@@ -61,11 +75,11 @@ export class FileGrantService {
     const record = this.grants.get(id);
     if (record?.pluginCode !== pluginCode || record.kind !== 'file' || record.access === 'read') return undefined;
     record.access = 'read_write';
-    return { id, name: baseName(record.path), kind: 'file' };
+    return { id, name: hostBaseName(record.path), kind: 'file' };
   }
 
-  grantSelectedDirectory(pluginCode: string, path: string): DirectoryGrant {
-    return this.grant(pluginCode, path, 'directory', undefined, undefined, true) as DirectoryGrant;
+  grantSelectedDirectory(pluginCode: string, path: string, recursive = false): DirectoryGrant {
+    return this.grant(pluginCode, path, 'directory', undefined, undefined, { recursive }) as DirectoryGrant;
   }
 
   takeSelectedDirectory(pluginCode: string, id: string): Readonly<GrantRecord> | undefined {
@@ -78,7 +92,7 @@ export class FileGrantService {
   grantDirectory(pluginCode: string, path: string, rootGrantId?: string): DirectoryGrant {
     const existing = Array.from(this.grants.entries()).find(([, record]) => record.pluginCode === pluginCode && record.kind === 'directory'
         && record.path === path && record.rootGrantId === rootGrantId && !record.selectedDirectory);
-    if (existing) return { id: existing[0], name: baseName(path), kind: 'directory' };
+    if (existing) return { id: existing[0], name: hostBaseName(path), kind: 'directory' };
     const grant = this.grant(pluginCode, path, 'directory', undefined, rootGrantId) as DirectoryGrant;
     return grant;
   }
@@ -135,21 +149,22 @@ export class FileGrantService {
   resolveOutputPath(pluginCode: string, directoryId: string, fileName: string): string | undefined {
     if (!isPlainFileName(fileName)) return undefined;
     const directory = this.resolveDirectory(pluginCode, directoryId);
-    return directory ? joinPath(directory, fileName) : undefined;
+    return directory ? joinHostPath(directory, fileName) : undefined;
   }
 
   static resolveStoragePath(storageDirectory: string, key: string): string | undefined {
-    if (!key || key.startsWith('/') || key.startsWith('\\') || key.split(/[\\/]/).some(part => part === '..' || part === '')) return undefined;
-    return `${storageDirectory.replace(/[\\/]+$/, '')}/${key}`;
+    const segments = key.split(/[\\/]/);
+    if (segments.some(part => part === '..' || part === '')) return undefined;
+    return joinHostPath(storageDirectory, ...segments);
   }
 
-  private grant(pluginCode: string, path: string, kind: GrantRecord['kind'], access?: GrantRecord['access'], rootGrantId?: string, selectedDirectory?: boolean): FileGrant | DirectoryGrant {
+  private grant(pluginCode: string, path: string, kind: GrantRecord['kind'], access?: GrantRecord['access'], rootGrantId?: string, selectedDirectory?: GrantRecord['selectedDirectory']): FileGrant | DirectoryGrant {
     const id = `file-grant-${++this.sequence}`;
     // A reference returned directly by a system dialog is valid for this
     // bridge session without being durable. Durable authorization is attached
     // only by permissions.grantDirectory / restoreDirectory.
     this.grants.set(id, { pluginCode, path, kind, access, rootGrantId, selectedDirectory });
-    return { id, name: baseName(path), kind } as FileGrant | DirectoryGrant;
+    return { id, name: hostBaseName(path), kind } as FileGrant | DirectoryGrant;
   }
 
   private advanceSequence(id: string) {
@@ -174,22 +189,22 @@ function isPlainFileName(value: string): boolean {
     && !value.includes('\\');
 }
 
-function baseName(path: string): string {
-  return path.split(/[\\/]/).filter(Boolean).pop() || path;
+export function hostBaseName(path: string): string {
+  return hostPathWithForwardSlashes(path).split('/').filter(Boolean).pop() || path;
 }
 
-function joinPath(directory: string, fileName: string): string {
-  return `${directory.replace(/[\\/]+$/, '')}/${fileName}`;
+export function hostPathWithForwardSlashes(path: string): string {
+  return sep() === '\\' ? path.replace(/\\/g, '/') : path;
 }
 
 function normalizePath(path: string): string {
-  const unified = path.replace(/\\/g, '/');
-  const prefix = unified.match(/^[A-Za-z]:/)?.[0] || (unified.startsWith('/') ? '/' : '');
+  const unified = hostPathWithForwardSlashes(path);
+  const prefix = unified.match(/^[A-Za-z]:\//)?.[0] ?? (unified.startsWith('/') ? '/' : '');
   const parts: string[] = [];
   for (const part of unified.slice(prefix.length).split('/')) {
     if (!part || part === '.') continue;
     if (part === '..') { parts.pop(); continue; }
     parts.push(part);
   }
-  return `${prefix}${parts.join('/')}`.replace(/\/$/, '') || prefix;
+  return `${prefix}${parts.join('/')}`;
 }

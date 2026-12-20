@@ -3,7 +3,7 @@ import { readonlyTransaction, normalizeError } from '@/sql/dbClient';
 import { Response } from '@/class';
 import { buildDebugIconDownloadPlan } from '@/utils/debugPluginAssets';
 import { assertMinimumPlatformVersion, isSemver, PlatformVersionError } from '@/utils/platformVersion';
-import { fileGrants } from '@/bridge/fileGrants';
+import { fileGrants, hostBaseName, hostPathWithForwardSlashes, normalizeHostPath } from '@/bridge/fileGrants';
 
 export const PLUGIN_TYPE_NORMAL = 0;
 export const PLUGIN_TYPE_DEBUG = 1;
@@ -137,7 +137,7 @@ export async function getAllSettings(): Promise<Response> {
  * Replaces the current binding atomically after a user selects a directory.
  * Each selection creates its own authorization record for this permission key.
  */
-export async function grantPluginDirectoryPermission(pluginCode: string, permissionKey: string, path: string, displayName: string): Promise<Response> {
+export async function grantPluginDirectoryPermission(pluginCode: string, permissionKey: string, path: string, displayName: string, recursive = false): Promise<Response> {
     const installation = fileGrants.installation(pluginCode);
     const setting = await findPluginDirectorySetting(pluginCode, permissionKey);
     if (setting.code !== 1) return setting;
@@ -155,10 +155,10 @@ export async function grantPluginDirectoryPermission(pluginCode: string, permiss
         },
         {
             sql: `INSERT INTO access_grant (grant_id, subject_type, subject_id, resource_type, permission_key, resource_locator,
-                                           resource_display_name, access_scope, status, granted_by, granted_at, created_at, updated_at)
-                  SELECT ?, 'plugin', ?, 'filesystem_directory', ?, ?, ?, 'read_write', 'active', 'user_selection', ?, ?, ?
+                                           resource_display_name, access_scope, status, granted_by, granted_at, created_at, updated_at, recursive)
+                  SELECT ?, 'plugin', ?, 'filesystem_directory', ?, ?, ?, 'read_write', 'active', 'user_selection', ?, ?, ?, ?
                   FROM tp_setting WHERE id = ? AND plugin_id = ? AND param_key = ? AND param_type = 'dir'`,
-            params: [grantId, pluginCode, permissionKey, path, displayName, now, now, now, current.id, current.plugin_id, permissionKey],
+            params: [grantId, pluginCode, permissionKey, path, displayName, now, now, now, recursive ? 1 : 0, current.id, current.plugin_id, permissionKey],
         },
         {
             sql: "UPDATE tp_setting SET param_value = ?, access_grant_id = ?, updated_at = ? WHERE id = ? AND plugin_id = ? AND param_key = ? AND param_type = 'dir'",
@@ -167,7 +167,7 @@ export async function grantPluginDirectoryPermission(pluginCode: string, permiss
     ]);
     if (saved.code !== 1) return saved;
     if (saved.data[2].affectedRows === 0) return Response.errorNotFound('插件目录设置已不存在');
-    return Response.ok({ grant_id: grantId, resource_locator: path, resource_display_name: displayName });
+    return Response.ok({ grant_id: grantId, resource_locator: path, resource_display_name: displayName, recursive: Boolean(recursive) });
 }
 
 function findPluginDirectorySetting(pluginCode: string, permissionKey: string) {
@@ -233,9 +233,9 @@ export async function revokePluginDirectoryPermission(pluginCode: string, permis
 }
 
 /** Trusted host settings UI entry: paths never cross the plugin bridge. */
-export async function selectPluginStorageDirectory(pluginCode: string, settingKey: string, path: string): Promise<Response> {
-    const name = path.split(/[\\/]/).filter(Boolean).pop() || path;
-    return grantPluginDirectoryPermission(pluginCode, settingKey, path, name);
+export async function selectPluginStorageDirectory(pluginCode: string, settingKey: string, path: string, recursive = false): Promise<Response> {
+    const nativePath = normalizeHostPath(path);
+    return grantPluginDirectoryPermission(pluginCode, settingKey, nativePath, hostBaseName(nativePath), recursive);
 }
 
 /**
@@ -244,7 +244,7 @@ export async function selectPluginStorageDirectory(pluginCode: string, settingKe
  * obtained by another plugin can never be resolved.
  */
 export async function getDirectoryAccessGrant(pluginCode: string, grantId: string, permissionKey: string | null = null): Promise<Response> {
-    const res = await query(`SELECT ag.grant_id, ag.resource_locator, ag.resource_display_name, ag.status, ts.param_value AS configured_path
+    const res = await query(`SELECT ag.grant_id, ag.resource_locator, ag.resource_display_name, ag.status, ag.recursive, ts.param_value AS configured_path
         FROM access_grant ag
         JOIN tp_plugin tp ON tp.plugin_code = ag.subject_id
         JOIN tp_setting ts ON ts.plugin_id = tp.id AND ts.param_key = ag.permission_key
@@ -1101,7 +1101,7 @@ async function projectPluginSetting(setting: any) {
         paramType: 'dir',
         accessGrantId: setting.access_grant_id ?? null,
         pathHash: path ? await directoryPathHash(path) : null,
-        directoryName: path ? path.split(/[\\/]/).filter(Boolean).pop() || path : null,
+        directoryName: path ? hostBaseName(path) : null,
     };
 }
 
@@ -1112,7 +1112,7 @@ export async function directoryPathHash(path: string): Promise<string> {
 }
 
 function normalizeDirectoryPath(path: string): string {
-    return String(path).replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+    return hostPathWithForwardSlashes(path).replace(/\/+$/, '') || '/';
 }
 
 /**

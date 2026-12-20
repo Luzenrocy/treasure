@@ -1,6 +1,43 @@
 import { describe, expect, it, vi } from 'vitest';
 import { capabilityRegistry, MENU_CAPABILITY_VERSION, REQUEST_TYPE_BY_CAPABILITY, isExpectedPluginOrigin, isKnownRequestType, requestTypeToCapability, responseTypeForRequestType, toResult, MENU_LABEL_ALIASES, findSubmenuRecursive, removeMenuItem, moveItemToEnd, mountPluginMenus, type MenuBuilderDeps } from './pluginBridge';
 
+import { sep } from '@tauri-apps/api/path';
+import { FileGrantService, isPathWithinGrantedRoot, joinHostPath } from './fileGrants';
+
+vi.mock('@tauri-apps/api/path', async importOriginal => ({
+  ...await importOriginal<typeof import('@tauri-apps/api/path')>(),
+  sep: vi.fn(() => '/'),
+}));
+
+describe('directory access', () => {
+  it('rejects the legacy dialog recursion option', () => {
+    const validate = capabilityRegistry['files.openDialog'].validate;
+    expect(validate({ kind: 'directory' })).toBe(true);
+    expect(validate({ kind: 'directory', recursive: true })).toBe(false);
+    expect(validate({ kind: 'directory', recursive: false })).toBe(false);
+    expect(validate({ kind: 'file', recursive: false })).toBe(false);
+  });
+
+  it('uses native separators for mixed Windows workspace and private storage paths', () => {
+    vi.mocked(sep).mockReturnValue('\\');
+    try {
+      expect(joinHostPath('C:\\Users\\example/shiyulu', 'test', 't.md')).toBe('C:\\Users\\example\\shiyulu\\test\\t.md');
+      expect(joinHostPath('C:/', 'test')).toBe('C:\\test');
+      expect(joinHostPath('\\\\server\\share/workspace', '.assets')).toBe('\\\\server\\share\\workspace\\.assets');
+      expect(FileGrantService.resolveStoragePath('C:\\Data/plugin', 'drafts\\first/note.md')).toBe('C:\\Data\\plugin\\drafts\\first\\note.md');
+      expect(isPathWithinGrantedRoot('C:\\test', 'C:/')).toBe(true);
+    } finally {
+      vi.mocked(sep).mockReturnValue('/');
+    }
+  });
+
+  it('keeps literal backslashes in POSIX filenames and uses slash for directory joins', () => {
+    expect(joinHostPath('/Users/example/folder\\name', 'note.md')).toBe('/Users/example/folder\\name/note.md');
+    expect(isPathWithinGrantedRoot('/Users/example/folder/name/note.md', '/Users/example/folder\\name')).toBe(false);
+    expect(FileGrantService.resolveStoragePath('/app/data', 'drafts\\first/note.md')).toBe('/app/data/drafts/first/note.md');
+  });
+});
+
 describe('menu bridge contract', () => {
   it('registers versioned menu operations with payload validation (建议 4: 结构校验增强)', () => {
     expect(MENU_CAPABILITY_VERSION).toBe(2);

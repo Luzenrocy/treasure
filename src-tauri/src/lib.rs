@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tauri::Manager;
 use tauri::State;
+use tauri_plugin_fs::FsExt;
 use tauri_plugin_notification::NotificationExt;
 use zip::ZipArchive;
 use sqlparser::ast::{Statement, Query, SetExpr, TableFactor, TableWithJoins, Join, AlterTableOperation, ColumnOption, TableConstraint, Ident, ObjectName, visit_relations_mut};
@@ -409,6 +410,27 @@ fn extract_tables_from_sql(sql: String) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
+async fn restore_directory_scope(
+    webview: tauri::Webview,
+    state: State<'_, Arc<StartupState>>,
+    plugin_code: String,
+    access_grant_id: String,
+) -> Result<bool, String> {
+    if webview.label() != "main" {
+        return Ok(false);
+    }
+    let initialized = state.get().await?;
+    let scope = webview.fs_scope();
+    tokio::task::spawn_blocking(move || {
+        let record = initialized.database.active_directory_scope(&plugin_code, &access_grant_id)
+            .map_err(|error| error.to_string())?;
+        let Some((path, recursive)) = record else { return Ok(false) };
+        scope.allow_directory(path, recursive).map_err(|error| error.to_string())?;
+        Ok(true)
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn move_to_trash(path: String) -> Result<(), String> {
     move_path_to_trash(&path)
 }
@@ -636,6 +658,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             record_startup_ready,
+            restore_directory_scope,
             move_to_trash,
             delete_directory,
             copy_directory,

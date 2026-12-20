@@ -10,7 +10,7 @@ import {
 } from './platformService';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
-vi.mock('@tauri-apps/api/path', () => ({ appDataDir: async () => '/app-data' }));
+vi.mock('@tauri-apps/api/path', () => ({ appDataDir: async () => '/app-data', sep: () => '/' }));
 vi.mock('@tauri-apps/plugin-fs', () => ({ exists: async () => false }));
 
 const migrations = readFileSync(new URL('../../src-tauri/src/db.rs', import.meta.url), 'utf8');
@@ -19,6 +19,7 @@ const schema = [
     ...['tp_plugin', 'tp_menu', 'tp_setting', 'access_grant'].map(table =>
         statements.find(sql => sql.startsWith(`CREATE TABLE IF NOT EXISTS ${table} (`))!),
     statements.find(sql => sql === 'ALTER TABLE tp_setting ADD COLUMN access_grant_id TEXT')!,
+    statements.find(sql => sql.startsWith('ALTER TABLE access_grant ADD COLUMN recursive '))!,
     statements.find(sql => sql.startsWith('CREATE UNIQUE INDEX IF NOT EXISTS idx_access_grant_active_permission_key'))!,
 ];
 
@@ -90,6 +91,15 @@ describe.skipIf(!sqlite)('persistent directory grants', () => {
         expect((await getSettingByKey('stone', key)).data.accessGrantId).toBeNull();
     });
 
+    it('persists the recursion mode for the current grant only', async () => {
+        install('stone');
+        const old = (await grantPluginDirectoryPermission('stone', key, path, 'workbooks')).data.grant_id;
+        const recursive = (await grantPluginDirectoryPermission('stone', key, path, 'workbooks', true)).data.grant_id;
+        const rows = db.prepare('SELECT recursive, status FROM access_grant WHERE grant_id = ?');
+        expect(rows.get(old)).toMatchObject({ recursive: 0, status: 'revoked' });
+        expect(rows.get(recursive)).toMatchObject({ recursive: 1, status: 'active' });
+    });
+
     it('rolls back a failed authorization and repairs only an invalid current binding', async () => {
         install('map');
         await setPluginDirectorySetting('map', key, path);
@@ -113,10 +123,10 @@ describe.skipIf(!sqlite)('persistent directory grants', () => {
 it('issues fresh directory selections and preserves a save-dialog file’s write permission', () => {
     const grants = new FileGrantService();
     const old = grants.issueDirectoryReference('map', path, 'durable-id');
-    const selected = grants.grantSelectedDirectory('map', path);
+    const selected = grants.grantSelectedDirectory('map', path, true);
     expect(selected.id).not.toBe(old.id);
     expect(grants.takeSelectedDirectory('stone', selected.id)).toBeUndefined();
-    expect(grants.takeSelectedDirectory('map', selected.id)?.path).toBe(path);
+    expect(grants.takeSelectedDirectory('map', selected.id)).toMatchObject({ path, selectedDirectory: { recursive: true } });
     expect(grants.takeSelectedDirectory('map', selected.id)).toBeUndefined();
 
     const file = grants.grantWritableFile('map', `${path}/example.gxp`);

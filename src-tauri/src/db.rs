@@ -165,6 +165,35 @@ impl Database {
         Ok(all_rows)
     }
 
+    pub(crate) fn active_directory_scope(
+        &self,
+        plugin_code: &str,
+        access_grant_id: &str,
+    ) -> RusResult<Option<(String, bool)>> {
+        let _guard = OpsGuard::new(Arc::clone(&self.ops_counter));
+        let conn = self.write_conn.lock().unwrap();
+        let record = conn.query_row(
+            "SELECT ag.resource_locator, ag.recursive, ts.param_value
+               FROM access_grant ag
+               JOIN tp_plugin tp ON tp.plugin_code = ag.subject_id
+               JOIN tp_setting ts ON ts.plugin_id = tp.id AND ts.param_key = ag.permission_key
+                                 AND ts.param_type = 'dir' AND ts.access_grant_id = ag.grant_id
+              WHERE ag.subject_type = 'plugin' AND ag.subject_id = ?1 AND ag.grant_id = ?2
+                AND ag.resource_type = 'filesystem_directory' AND ag.status = 'active'",
+            [plugin_code, access_grant_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, Option<String>>(2)?)),
+        ).optional()?;
+
+        Ok(record.and_then(|(path, recursive, configured)| {
+            let path = native_directory_path(path);
+            let configured = native_directory_path(configured?);
+            let same_directory = !configured.is_empty()
+                && configured.trim_end_matches(std::path::MAIN_SEPARATOR)
+                    == path.trim_end_matches(std::path::MAIN_SEPARATOR);
+            (same_directory && std::path::Path::new(&path).is_absolute()).then_some((path, recursive))
+        }))
+    }
+
     pub fn run_migrations(&self) -> RusResult<i64> {
         let _guard = OpsGuard::new(Arc::clone(&self.ops_counter));
         let mut conn = self.write_conn.lock().unwrap();
@@ -186,7 +215,7 @@ impl Database {
             })
             .unwrap_or(0);
 
-    let migrations: [(&str, &str); 10] = [
+    let migrations: [(&str, &str); 11] = [
             ("1", "Platform Base"),
             ("2", "Add param_key"),
             ("3", "Plugin Init Script Log"),
@@ -197,6 +226,7 @@ impl Database {
             ("8", "2.0.0 Access grant baseline"),
         ("9", "Access grant active permission index"),
         ("10", "Add plugin market API setting"),
+        ("11", "Persist directory recursion mode"),
         ];
 
         for (version_str, name) in &migrations {
@@ -218,6 +248,7 @@ impl Database {
                           8 => apply_v8(&tx).map_err(|e| e.to_string())?,
             9 => apply_v9(&tx).map_err(|e| e.to_string())?,
             10 => apply_v10(&tx).map_err(|e| e.to_string())?,
+            11 => apply_v11(&tx).map_err(|e| e.to_string())?,
                           _ => {}
                     }
                     tx.execute(
@@ -623,9 +654,56 @@ fn apply_v10(tx: &rusqlite::Transaction) -> RusResult<()> {
     Ok(())
 }
 
+fn apply_v11(tx: &rusqlite::Transaction) -> RusResult<()> {
+    tx.execute("ALTER TABLE access_grant ADD COLUMN recursive INTEGER NOT NULL DEFAULT 0 CHECK (recursive IN (0, 1))", [])?;
+    Ok(())
+}
+
+fn native_directory_path(path: String) -> String {
+    if cfg!(windows) { path.replace('/', "\\") } else { path }
+}
+
 #[cfg(test)]
 mod migration_tests {
     use super::*;
+
+    #[test]
+    fn reads_directory_scope_only_for_the_current_owner_and_binding() {
+        let database = Database::open(":memory:", 1_000).expect("open in-memory database");
+        database.run_migrations().expect("migrate in-memory database");
+        let path = std::env::temp_dir().to_string_lossy().into_owned();
+        {
+            let conn = database.write_conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tp_plugin (plugin_code, plugin_alias, plugin_version, created_at, updated_at)
+                 VALUES ('notes', 'Notes', '1.0.0', 0, 0)",
+                [],
+            ).unwrap();
+            let plugin_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO access_grant (grant_id, subject_type, subject_id, resource_type,
+                 permission_key, resource_locator, resource_display_name, access_scope, granted_by, granted_at, created_at, updated_at)
+                 VALUES ('grant', 'plugin', 'notes', 'filesystem_directory',
+                         'workspace', ?1, 'Notes', 'read_write', 'user_selection', 0, 0, 0)",
+                [&path],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO tp_setting (param_code, param_name, param_key, param_type, param_value, access_grant_id, plugin_id, created_at, updated_at)
+                 VALUES ('notes::workspace', 'Workspace', 'workspace', 'dir', ?1, 'grant', ?2, 0, 0)",
+                rusqlite::params![&path, plugin_id],
+            ).unwrap();
+        }
+        assert_eq!(database.active_directory_scope("notes", "grant").unwrap(), Some((path.clone(), false)));
+        assert_eq!(database.active_directory_scope("other", "grant").unwrap(), None);
+        database.write_conn.lock().unwrap().execute(
+            "UPDATE access_grant SET recursive = 1 WHERE grant_id = 'grant'", [],
+        ).unwrap();
+        assert_eq!(database.active_directory_scope("notes", "grant").unwrap(), Some((path, true)));
+        database.write_conn.lock().unwrap().execute(
+            "UPDATE access_grant SET status = 'revoked' WHERE grant_id = 'grant'", [],
+        ).unwrap();
+        assert_eq!(database.active_directory_scope("notes", "grant").unwrap(), None);
+    }
 
     #[test]
     fn initializes_an_empty_database_in_migration_order() {
@@ -649,7 +727,7 @@ mod migration_tests {
             .expect("read applied migration history");
         assert_eq!(
             versions.iter().map(|row| row["version"].as_i64()).collect::<Vec<_>>(),
-            vec![Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(8), Some(9), Some(10)],
+            vec![Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(8), Some(9), Some(10), Some(11)],
         );
     }
 }

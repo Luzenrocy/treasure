@@ -21,14 +21,15 @@
  */
 
 import { PluginSqlExecutor } from './pluginSqlExecutor';
-import { mkdir, readDir, readFile, writeFile } from '@tauri-apps/plugin-fs';
+import { exists, mkdir, readDir, readFile, stat, writeFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
+import { appDataDir, dirname } from '@tauri-apps/api/path';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { getDirectoryAccessGrant, getSettingsByPluginCode, grantPluginDirectoryPermission, revokePluginDirectoryPermission, getSettingByKey, setPluginDirectorySetting, upsertSettingByKey, verifyPluginDirectoryGrant } from '@/sql/platformService';
 import { useMenuRegistry } from '@/store/menuRegistry';
 import { useTabsStore } from '@/store/tabs';
 import { logEvent } from '@/utils/logger';
-import { fileGrants, FileGrantService, isPathWithinGrantedRoot } from './fileGrants';
+import { fileGrants, FileGrantService, hostBaseName, hostPathWithForwardSlashes, isPathWithinGrantedRoot, joinHostPath, normalizeHostPath } from './fileGrants';
 import { isInstalledPluginOrigin, isInstalledPluginUrl } from '@/utils/pluginUrl';
 
 /** 插件 SQL 安全执行器（全局单例） */
@@ -142,7 +143,7 @@ export const capabilityRegistry: Record<string, CapabilityRegistration> = {
     'database.query': { capability: 'database', action: 'query', minPlatformVersion: '2.0.0', validate: p => typeof p?.sql === 'string' && Array.isArray(p?.tables) },
     'database.execute': { capability: 'database', action: 'execute', minPlatformVersion: '2.0.0', validate: p => typeof p?.sql === 'string' && Array.isArray(p?.tables) },
     'database.transaction': { capability: 'database', action: 'transaction', minPlatformVersion: '2.0.0', validate: p => Array.isArray(p?.statements) },
-    'files.openDialog': { capability: 'files', action: 'openDialog', minPlatformVersion: '2.0.0', validate: p => p?.kind === 'file' || p?.kind === 'directory' },
+    'files.openDialog': { capability: 'files', action: 'openDialog', minPlatformVersion: '2.0.0', validate: p => (p?.kind === 'file' || p?.kind === 'directory') && !Object.prototype.hasOwnProperty.call(p ?? {}, 'recursive') },
     'files.saveDialog': { capability: 'files', action: 'saveDialog', minPlatformVersion: '2.0.0', validate: p => isPlainFileName(p?.defaultFileName) && (!p.filters || Array.isArray(p.filters)) && (!p.initialDirectory || typeof p.initialDirectory.id === 'string') },
     'files.readFile': { capability: 'files', action: 'readGrantedFile', minPlatformVersion: '2.0.0', validate: p => typeof p?.file?.id === 'string' },
     'files.writeFile': { capability: 'files', action: 'writeGrantedFile', minPlatformVersion: '2.0.0', validate: p => isUint8Array(p?.data) && ((typeof p?.directory?.id === 'string' && isPlainFileName(p?.fileName)) || (typeof p?.file?.id === 'string' && !p?.directory && !p?.fileName)) },
@@ -152,6 +153,8 @@ export const capabilityRegistry: Record<string, CapabilityRegistration> = {
     'storage.read': { capability: 'storage', action: 'readStorageFile', minPlatformVersion: '2.0.0', validate: p => typeof p?.key === 'string' },
     'storage.write': { capability: 'storage', action: 'writeStorageFile', minPlatformVersion: '2.0.0', validate: p => typeof p?.key === 'string' && isUint8Array(p?.data) },
     'storage.remove': { capability: 'storage', action: 'deleteStorageFile', minPlatformVersion: '2.0.0', validate: p => typeof p?.key === 'string' },
+    'storage.exists': { capability: 'storage', action: 'existsStorageFile', minPlatformVersion: '2.0.0', validate: p => typeof p?.key === 'string' },
+    'storage.list': { capability: 'storage', action: 'listStorageFiles', minPlatformVersion: '2.0.0', validate: p => p === undefined || (typeof p === 'object' && (p.prefix === undefined || typeof p.prefix === 'string')) },
     'settings.list': { capability: 'settings', action: 'getSettings', minPlatformVersion: '2.0.0', validate: () => true },
     'settings.get': { capability: 'settings', action: 'getSettingByKey', minPlatformVersion: '2.0.0', validate: p => typeof p?.key === 'string' },
     'settings.set': { capability: 'settings', action: 'saveSettingByKey', minPlatformVersion: '2.0.0', validate: p => typeof p?.key === 'string' && (typeof p?.value === 'string' || typeof p?.directory?.id === 'string') },
@@ -366,10 +369,12 @@ export function initPluginBridge() {
 
                 case 'readStorageFile':
                 case 'writeStorageFile':
-                case 'deleteStorageFile': {
-                    const { appDataDir } = await import('@tauri-apps/api/path');
-                    const base = `${await appDataDir()}/plugin/${pluginCode}/data`;
-                    const path = FileGrantService.resolveStoragePath(base, data.key);
+                case 'deleteStorageFile':
+                case 'existsStorageFile':
+                case 'listStorageFiles': {
+                    const base = joinHostPath(await appDataDir(), 'plugin', pluginCode, 'data');
+                    const key = action === 'listStorageFiles' ? (data?.prefix ?? '') : data?.key;
+                    const path = key === '' ? base : FileGrantService.resolveStoragePath(base, key);
                     if (!path) { result = { ok: false, error: { code: 'VALIDATION_FAILED', message: '私有存储键无效' } }; break; }
                     if (action === 'readStorageFile') {
                         const bytes = await readFile(path);
@@ -379,7 +384,13 @@ export function initPluginBridge() {
                     }
                     else if (action === 'writeStorageFile') {
                         if (data.bytes.length > MAX_FILE_BYTES) { result = { ok: false, error: { code: 'FILE_TOO_LARGE', message: `单个文件不能超过 ${MAX_FILE_BYTES} 字节` } }; break; }
-                        await mkdir(path.split('/').slice(0, -1).join('/'), { recursive: true }); await writeFile(path, new Uint8Array(data.bytes)); result = { ok: true, value: undefined };
+                        await mkdir(await dirname(path), { recursive: true }); await writeFile(path, new Uint8Array(data.bytes)); result = { ok: true, value: undefined };
+                    }
+                    else if (action === 'existsStorageFile') {
+                        result = { ok: true, value: await exists(path) };
+                    }
+                    else if (action === 'listStorageFiles') {
+                        result = { ok: true, value: await listStorageEntries(base, path) };
                     }
                     else { await invoke('move_to_trash', { path }); result = { ok: true, value: undefined }; }
                     break;
@@ -395,7 +406,7 @@ export function initPluginBridge() {
                         break;
                     }
                     result = { ok: true, value: entries.map(entry => {
-                        const childPath = `${path.replace(/[\\/]+$/, '')}/${entry.name}`;
+                        const childPath = joinHostPath(path, entry.name);
                         return entry.isDirectory
                             ? { name: entry.name, kind: 'directory', directory: fileGrants.grantDirectory(pluginCode, childPath, rootGrantId) }
                             : { name: entry.name, kind: 'file', file: fileGrants.grantFile(pluginCode, childPath, rootGrantId) };
@@ -440,10 +451,10 @@ export function initPluginBridge() {
                         break;
                     }
                     if (data.kind === 'directory') {
-                        result = { ok: true, value: fileGrants.grantSelectedDirectory(pluginCode, selected as string) };
+                        result = { ok: true, value: fileGrants.grantSelectedDirectory(pluginCode, normalizeHostPath(selected as string)) };
                     } else {
                         const paths = Array.isArray(selected) ? selected : [selected];
-                        result = { ok: true, value: paths.map(path => fileGrants.grantFile(pluginCode, path)) };
+                        result = { ok: true, value: paths.map(path => fileGrants.grantFile(pluginCode, normalizeHostPath(path))) };
                     }
                     break;
                 }
@@ -453,7 +464,7 @@ export function initPluginBridge() {
                     const selected = await save({
                         title: data.title,
                         filters: data.filters,
-                        defaultPath: initialDirectory ? `${initialDirectory.replace(/[\\/]+$/, '')}/${data.defaultFileName}` : data.defaultFileName,
+                        defaultPath: initialDirectory ? joinHostPath(initialDirectory, data.defaultFileName) : data.defaultFileName,
                         canCreateDirectories: true,
                     });
                     if (fileGrants.installation(pluginCode) !== installation) {
@@ -464,7 +475,7 @@ export function initPluginBridge() {
                         result = { ok: false, error: { code: 'CANCELLED', message: '用户取消保存' } };
                         break;
                     }
-                    result = { ok: true, value: fileGrants.grantWritableFile(pluginCode, selected) };
+                    result = { ok: true, value: fileGrants.grantWritableFile(pluginCode, normalizeHostPath(selected)) };
                     break;
                 }
 
@@ -493,9 +504,9 @@ export function initPluginBridge() {
                     }
                     const rootGrantId = data.directoryId ? fileGrants.getDirectoryGrant(pluginCode, data.directoryId)?.rootGrantId : undefined;
                     if (data.bytes.length > MAX_FILE_BYTES) { result = { ok: false, error: { code: 'FILE_TOO_LARGE', message: `单个文件不能超过 ${MAX_FILE_BYTES} 字节` } }; break; }
-                    // Ensure a directory reference that was just created or restored
-                    // is materialized before creating the child file.
-                    await mkdir(path.split('/').slice(0, -1).join('/'), { recursive: true });
+                    // Directory grants can materialize the parent. A Save dialog
+                    // already selects a parent and grants scope for the file itself.
+                    if (!data.fileId) await mkdir(await dirname(path), { recursive: true });
                     if (fileGrants.installation(pluginCode) !== installation) {
                         result = expiredPluginReference();
                         break;
@@ -539,7 +550,8 @@ export function initPluginBridge() {
                 case 'grantDirectory': {
                     const selected = fileGrants.takeSelectedDirectory(pluginCode, data.directory.id);
                     if (!selected) { result = await deniedDirectoryAccess(pluginCode, action, data.directory.id); break; }
-                    result = await grantPluginDirectoryPermission(pluginCode, data.permissionKey, selected.path, selected.path.split(/[\\/]/).filter(Boolean).pop() || selected.path);
+                    const name = hostBaseName(selected.path);
+                    result = await grantPluginDirectoryPermission(pluginCode, data.permissionKey, selected.path, name, data.recursive === true);
                     if (result?.code === 1) {
                         const grant = result.data;
                         if (fileGrants.installation(pluginCode) !== installation) {
@@ -548,7 +560,7 @@ export function initPluginBridge() {
                         }
                         result = {
                             ok: true,
-                            value: { accessGrantId: grant.grant_id, directory: fileGrants.issueDirectoryReference(pluginCode, grant.resource_locator, grant.grant_id) },
+                            value: { accessGrantId: grant.grant_id, directory: fileGrants.issueDirectoryReference(pluginCode, grant.resource_locator, grant.grant_id), recursive: grant.recursive === true },
                         };
                     } else {
                         result = toDirectoryPermissionResult(result);
@@ -559,9 +571,14 @@ export function initPluginBridge() {
                 case 'verifyDirectoryGrant': {
                     const storageDirectory = await verifyPluginDirectoryGrant(pluginCode, data.permissionKey, data.accessGrantId, data.pathHash);
                     if (storageDirectory.code !== 1) { result = toDirectoryPermissionResult(storageDirectory); break; }
-                    if (fileGrants.installation(pluginCode) !== installation) { result = expiredPluginReference(); break; }
                     const record = storageDirectory.data;
-                    result = { ok: true, value: { accessGrantId: record.grant_id, directory: fileGrants.issueDirectoryReference(pluginCode, record.resource_locator, record.grant_id) } };
+                    if (!await restoreDirectoryScope(pluginCode, record.grant_id)) {
+                        result = await deniedDirectoryAccess(pluginCode, action, record.grant_id);
+                        break;
+                    }
+                    if (fileGrants.installation(pluginCode) !== installation) { result = expiredPluginReference(); break; }
+                    const path = normalizeHostPath(record.resource_locator);
+                    result = { ok: true, value: { accessGrantId: record.grant_id, directory: fileGrants.issueDirectoryReference(pluginCode, path, record.grant_id), recursive: record.recursive === 1 || record.recursive === true } };
                     break;
                 }
 
@@ -690,6 +707,10 @@ function toDirectoryPermissionResult(response: { code: number; msg: string }) {
     return response;
 }
 
+function restoreDirectoryScope(pluginCode: string, accessGrantId: string): Promise<boolean> {
+    return invoke('restore_directory_scope', { pluginCode, accessGrantId });
+}
+
 async function resolveDirectoryGrant(pluginCode: string, grantId: string) {
     const response = await getDirectoryAccessGrant(pluginCode, grantId);
     if (response.code === -3) return undefined;
@@ -720,9 +741,10 @@ async function resolveGrantedDirectory(pluginCode: string, directoryId: unknown)
     // Only a durable root grant can be restored after the bridge cache is
     // recreated. A child reference deliberately expires with that cache.
     const record = await resolveDirectoryGrant(pluginCode, directoryId);
-    if (!record) return undefined;
-    fileGrants.restoreDirectory(pluginCode, record.grant_id, record.resource_locator, record.resource_display_name);
-    return record.resource_locator;
+    if (!record || !await restoreDirectoryScope(pluginCode, record.grant_id)) return undefined;
+    const path = normalizeHostPath(record.resource_locator);
+    fileGrants.restoreDirectory(pluginCode, record.grant_id, path, record.resource_display_name);
+    return path;
 }
 
 async function resolveGrantedFile(pluginCode: string, fileId: unknown): Promise<string | undefined> {
@@ -734,6 +756,28 @@ async function resolveGrantedFile(pluginCode: string, fileId: unknown): Promise<
     return root && isPathWithinGrantedRoot(file.path, root.resource_locator)
         ? file.path
         : undefined;
+}
+
+async function listStorageEntries(base: string, directory: string): Promise<Array<{ key: string; size: number; updatedAt?: number }>> {
+    if (!(await exists(directory))) return [];
+    const root = hostPathWithForwardSlashes(base).replace(/\/+$/, '');
+    const entries: Array<{ key: string; size: number; updatedAt?: number }> = [];
+    async function visit(current: string): Promise<void> {
+        for (const entry of await readDir(current)) {
+            const path = joinHostPath(current, entry.name);
+            if (entry.isDirectory) {
+                await visit(path);
+                continue;
+            }
+            const info = await stat(path);
+            const normalized = hostPathWithForwardSlashes(path);
+            const key = normalized.startsWith(`${root}/`) ? normalized.slice(root.length + 1) : entry.name;
+            entries.push({ key, size: info.size, ...(info.mtime ? { updatedAt: info.mtime.getTime() } : {}) });
+        }
+    }
+    await visit(directory);
+    entries.sort((left, right) => left.key.localeCompare(right.key));
+    return entries;
 }
 
 async function deniedDirectoryAccess(pluginCode: string, action: string, directoryId: unknown, fileName?: unknown) {
@@ -760,7 +804,7 @@ async function deniedFileAccess(pluginCode: string, action: string, fileId: unkn
 async function resolveGrantedOutputPath(pluginCode: string, directoryId: unknown, fileName: unknown): Promise<string | undefined> {
     if (!isPlainFileName(fileName)) return undefined;
     const directory = await resolveGrantedDirectory(pluginCode, directoryId);
-    return directory ? `${directory.replace(/[\\/]+$/, '')}/${fileName}` : undefined;
+    return directory ? joinHostPath(directory, fileName) : undefined;
 }
 
 /**

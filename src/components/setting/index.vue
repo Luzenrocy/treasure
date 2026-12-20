@@ -297,15 +297,17 @@ export default defineComponent({
     },
     async loadLocalDir(item: any) {
       try {
+        const recursive = item.param_key === 'storage_dir' && this.safeJsonParse(item.param_properties, {})?.recursive === true;
         const selected = await open({
           directory: true,
+          recursive,
           multiple: false,
           title: '选择目录'
         });
 
         if (selected && typeof selected === 'string') {
           if (item.param_key === 'storage_dir') {
-            const bound = await selectPluginStorageDirectory(item.plugin_code, item.param_key, selected);
+            const bound = await selectPluginStorageDirectory(item.plugin_code, item.param_key, selected, recursive);
             if (bound.code !== 1) throw new Error(bound.msg || '目录授权绑定失败');
             if (!applySelectedDirectory(item, selected, bound.data)) throw new Error('目录授权返回的路径为空');
           } else applySelectedDirectory(item, selected);
