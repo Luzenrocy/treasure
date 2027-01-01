@@ -114,7 +114,7 @@ import { assertMinimumPlatformVersion, PlatformVersionError } from '@/utils/plat
 import { useMenuStore } from '@/store/menu';
 import { useTabsStore } from '@/store/tabs';
 import { logEvent } from '@/utils/logger';
-import { findPluginPackageRoot } from './packageImport';
+import { findPluginPackageRoot, zipBaseName } from './packageImport';
 import { removeSelectedPluginId, retainExistingPluginIds, toggleSelectedPluginId } from './selection';
 
 export default defineComponent({
@@ -369,7 +369,7 @@ export default defineComponent({
 
         if (kind === 'zip') {
           const appDataPath = await appDataDir();
-          const zipBase = selected.split('/').pop()!.replace(/\.zip$/i, '');
+          const zipBase = zipBaseName(selected);
           const tmpRoot = `${appDataPath}/tmp`;
           await mkdir(tmpRoot, { recursive: true });
           tmpExtractDir = `${tmpRoot}/${Date.now()}_${zipBase}`;

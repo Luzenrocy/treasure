@@ -134,6 +134,7 @@ import { applySelectedDirectory } from './directorySetting';
 import { ElMessage } from 'element-plus';
 import {useMenuStore} from "@/store/menu";
 import { open } from '@tauri-apps/plugin-dialog';
+import { invoke } from '@tauri-apps/api/core';
 import { logEvent, setLogLevel } from '@/utils/logger';
 
 export default defineComponent({
@@ -310,6 +311,11 @@ export default defineComponent({
             const bound = await selectPluginStorageDirectory(item.plugin_code, item.param_key, selected, recursive);
             if (bound.code !== 1) throw new Error(bound.msg || '目录授权绑定失败');
             if (!applySelectedDirectory(item, selected, bound.data)) throw new Error('目录授权返回的路径为空');
+            // The dialog only adds a non-recursive scope while its selection is
+            // alive; the durable grant above carries the recursion mode. Extend
+            // the process scope now so writes to nested paths succeed on the
+            // first selection instead of only after re-opening the plugin.
+            await invoke('restore_directory_scope', { pluginCode: item.plugin_code, accessGrantId: bound.data.grant_id });
           } else applySelectedDirectory(item, selected);
         }
       } catch (error) {
@@ -355,7 +361,7 @@ export default defineComponent({
 
 <style scoped>
 .setting-container {
-  height: calc(100vh - 40px);
+  height: 100%;
   display: flex;
   flex-direction: column;
   overflow: hidden;

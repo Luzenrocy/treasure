@@ -541,8 +541,21 @@ getCacheKey(route: RouteLocationNormalizedLoaded): string {
 
         &.is-active {
           background-color: var(--treasure-side-active-bg) !important;
-          border-left: 3px solid var(--treasure-side-accent);
           color:  var(--el-color-primary);
+
+          // Draw the accent marker without consuming layout width; a border-left
+          // would shrink the 128px sidebar label by 3px and truncate 4 CJK
+          // characters to an ellipsis on Windows.
+          &::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            left: 0;
+            width: 3px;
+            background-color: var(--treasure-side-accent);
+            pointer-events: none;
+          }
         }
       }
     }
@@ -605,16 +618,6 @@ background-color: var(--treasure-side-backgroud-color);
     :deep(> .el-menu-item.is-active),
     :deep(> .el-sub-menu.is-active > .el-sub-menu__title) {
       border-left: 0 !important;
-
-      &::before {
-        content: '';
-        position: absolute;
-        top: 0;
-        bottom: 0;
-        left: 0;
-        width: 3px;
-        background-color: var(--treasure-side-accent);
-      }
     }
   }
 

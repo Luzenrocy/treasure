@@ -558,6 +558,13 @@ export function initPluginBridge() {
                             result = expiredPluginReference();
                             break;
                         }
+                        // The dialog only scoped the non-recursive directory (and
+                        // only while its selection was alive). Align the process
+                        // fs scope with the durable grant immediately, otherwise
+                        // nested paths such as `.assets/.asset-index.json` fail
+                        // with "forbidden path" until `verifyDirectoryGrant`
+                        // re-runs on the next plugin open.
+                        await restoreDirectoryScope(pluginCode, grant.grant_id);
                         result = {
                             ok: true,
                             value: { accessGrantId: grant.grant_id, directory: fileGrants.issueDirectoryReference(pluginCode, grant.resource_locator, grant.grant_id), recursive: grant.recursive === true },
